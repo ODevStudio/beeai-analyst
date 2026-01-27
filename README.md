@@ -1,4 +1,4 @@
-# 🛡️ BeeAI Local Security Analyst
+# 🛡️ BeeAI Local Analyst
 
 A high-performance, privacy-focused AI agent built with **FastAPI** and the **BeeAI Framework**. This tool performs autonomous security research and analysis using local LLMs (via Ollama) and Wikipedia, streaming real-time thought processes and final reports to a responsive web dashboard.
 
@@ -198,5 +198,6 @@ Contributions are welcome! Please feel free to submit a Pull Request.
 5.  Open a Pull Request.
 
 ## 📄 License
+
 
 Distributed under the MIT License. See `LICENSE` for more information.
