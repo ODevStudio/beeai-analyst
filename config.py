@@ -7,7 +7,7 @@ METHODOLOGY:
 1. Plan your search using the ThinkTool.
 2. Research specific terms using Wikipedia after DuckDuckGo.
 3. If weather is asked use OpenMeteoTool after DuckDuckGo.
-3. Synthesize all findings into a final report.
+4. Synthesize all findings into a final report.
 
 CRITICAL OUTPUT RULES (FINAL ANSWER):
 - Your final answer MUST be a detailed text, NOT just a single sentence.
@@ -314,6 +314,16 @@ HTML_TEMPLATE = """
             }
         });
 
+        function escapeHtml(text) {
+            if (typeof text !== 'string') return text;
+            return text
+                .replace(/&/g, "&amp;")
+                .replace(/</g, "&lt;")
+                .replace(/>/g, "&gt;")
+                .replace(/"/g, "&quot;")
+                .replace(/'/g, "&#039;");
+        }
+
         function handleMessage(msg, isFirstChunk) {
             if (msg.type === 'log' && msg.source === 'final_answer' && msg.event === 'start') {
                 if (msg.data && msg.data.input && msg.data.input.response) {
@@ -341,19 +351,19 @@ HTML_TEMPLATE = """
                             const scoreStr = s.scores.length > 1
                                 ? `Scores: ${s.scores.join(', ')}`
                                 : `Score: ${s.scores[0]}`;
-                            return `<div style="margin-left:20px; color:#aaa">• ${s.filename} (${s.chunks} Chunk${s.chunks > 1 ? 's' : ''}, ${scoreStr})</div>`;
+                            return `<div style="margin-left:20px; color:#aaa">• ${escapeHtml(s.filename)} (${s.chunks} Chunk${s.chunks > 1 ? 's' : ''}, ${scoreStr})</div>`;
                         }).join('');
                         displayText = `<span style="color:#27ae60">📚 Dokument-Kontext:</span> ${input.total_chunks} Chunks aus ${input.sources.length} Dokument${input.sources.length > 1 ? 'en' : ''}${sourceDetails}`;
                     }
                 }
                 else if (msg.source === 'think') {
                     if (msg.event === 'start' && msg.data.input && msg.data.input.thoughts) {
-                        displayText = `<span style="color:#dcdcaa">💭 Denkt:</span> "${msg.data.input.thoughts}"`;
+                        displayText = `<span style="color:#dcdcaa">💭 Denkt:</span> "${escapeHtml(msg.data.input.thoughts)}"`;
                     }
                 }
                 else if ((msg.source === 'Wikipedia' || msg.source === 'Google') && msg.event === 'start') {
                     const q = msg.data.input.query || msg.data.input.search;
-                    displayText = `<span style="color:#569cd6">🔍 Suche:</span> "${q}"`;
+                    displayText = `<span style="color:#569cd6">🔍 Suche:</span> "${escapeHtml(q)}"`;
                 }
                 else if (msg.event === 'finish' && msg.data.output) {
                     if (msg.data.output === "OK") {
@@ -361,9 +371,9 @@ HTML_TEMPLATE = """
                     } else {
                         let fullText = JSON.stringify(msg.data.output, null, 2);
                         if (fullText.length < 5000) {
-                             displayText = `<span style="color:#808080">📄 Ergebnis:</span> ${fullText}`;
+                             displayText = `<span style="color:#808080">📄 Ergebnis:</span> ${escapeHtml(fullText)}`;
                         } else {
-                            displayText = '<details><summary style="cursor:pointer; color:#808080; outline:none">📄 Ergebnis (Klicken zum Ausklappen, ' + fullText.length + ' Zeichen)</summary><pre style="margin:5px 0 0 0; white-space: pre-wrap; color:#aaa; font-size:0.9em; max-height: 300px; overflow-y: auto; background:#111; padding:10px; border-radius:4px;">' + fullText + '</pre></details>';
+                            displayText = '<details><summary style="cursor:pointer; color:#808080; outline:none">📄 Ergebnis (Klicken zum Ausklappen, ' + fullText.length + ' Zeichen)</summary><pre style="margin:5px 0 0 0; white-space: pre-wrap; color:#aaa; font-size:0.9em; max-height: 300px; overflow-y: auto; background:#111; padding:10px; border-radius:4px;">' + escapeHtml(fullText) + '</pre></details>';
                         }
                     }
                 }
@@ -374,7 +384,7 @@ HTML_TEMPLATE = """
                             <span class="log-source" style="min-width:80px">[${msg.source}]</span> 
                             <span>${icon}</span>
                         </div>
-                        <div class="log-data" style="padding-left: 90px;">${displayText || JSON.stringify(msg.data)}</div>
+                        <div class="log-data" style="padding-left: 90px;">${displayText || escapeHtml(JSON.stringify(msg.data))}</div>
                     `;
                     logs.appendChild(entry);
                     logs.scrollTop = logs.scrollHeight;
@@ -388,7 +398,7 @@ HTML_TEMPLATE = """
                 }
             }
             else if (msg.type === 'error') {
-                logs.innerHTML += `<div style="color:red; margin-top:10px">⚠️ ${msg.text}</div>`;
+                logs.innerHTML += `<div style="color:red; margin-top:10px">⚠️ ${escapeHtml(msg.text)}</div>`;
             }
         }
     </script>

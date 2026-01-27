@@ -10,12 +10,22 @@ import uvicorn
 import orjson
 from config import SYSTEM_INSTRUCTIONS, HTML_TEMPLATE
 
+# --- Logging Configuration (Moved up for visibility) ---
+logging.basicConfig(level=logging.WARNING)
+logger = logging.getLogger("BeeAI")
+logger.setLevel(logging.INFO)
+
 # --- FastAPI Imports ---
 from fastapi import FastAPI, Request, UploadFile, File, Form
 from fastapi.responses import HTMLResponse, StreamingResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from pydantic_core import to_jsonable_python
+
+# --- Configuration ---
+# Use environment variables with defaults for flexibility
+os.environ["OPENAI_API_KEY"] = os.getenv("OPENAI_API_KEY", "ollama")
+os.environ["OPENAI_BASE_URL"] = os.getenv("OPENAI_BASE_URL", "http://localhost:11434/v1")
 
 # --- RAG Imports (docling + chromadb) - Optional ---
 RAG_AVAILABLE = False
@@ -26,15 +36,10 @@ try:
     import chromadb
     from chromadb.config import Settings
     RAG_AVAILABLE = True
-except ImportError:
-    pass  # RAG dependencies not available - file upload will be disabled
-except Exception:
-    pass  # Other errors during import - file upload will be disabled
-
-# --- Konfiguration ---
-os.environ["OPENAI_API_KEY"] = "ollama"
-os.environ["OPENAI_BASE_URL"] = "http://localhost:11434/v1"
-#os.environ["OLLAMA_NUM_CTX"] = "8192"
+except ImportError as e:
+    logger.warning(f"RAG dependencies missing (docling/chromadb): {e}. File upload disabled.")
+except Exception as e:
+    logger.warning(f"RAG initialization failed: {e}. File upload disabled.")
 
 # --- BeeAI Framework Imports ---
 from beeai_framework.agents.requirement import RequirementAgent
@@ -54,21 +59,23 @@ OPENAI_AVAILABLE = False
 try:
     from openai import AsyncOpenAI
     OPENAI_AVAILABLE = True
-except ImportError:
-    pass  # openai package not available
-except Exception:
-    pass  # Other errors during import
+except ImportError as e:
+    logger.warning(f"OpenAI SDK missing: {e}. Embeddings disabled.")
+except Exception as e:
+    logger.warning(f"OpenAI Client init failed: {e}. Embeddings disabled.")
 
 gpu_semaphore = asyncio.Semaphore(1)
 
 # --- RAG Configuration ---
-EMBEDDING_MODEL = "nomic-embed-text"  # Ollama embedding model
+EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "nomic-embed-text")
 CHUNK_SIZE = 500
 CHUNK_OVERLAP = 50
 TOP_K_RESULTS = 5
+MAX_CONTEXT_LENGTH = 6000  # Safety limit for RAG context
 
 # Session-based document stores: session_id -> {collection, files_info}
 session_stores: dict[str, dict] = {}
+sessions_lock = asyncio.Lock()
 
 # Initialize RAG components only if dependencies are available
 chroma_client = None
@@ -87,8 +94,8 @@ if RAG_AVAILABLE and OPENAI_AVAILABLE:
 
         # OpenAI-compatible client for Ollama embeddings
         embedding_client = AsyncOpenAI(
-            api_key="ollama",
-            base_url="http://localhost:11434/v1"
+            api_key=os.environ["OPENAI_API_KEY"],
+            base_url=os.environ["OPENAI_BASE_URL"]
         )
 
         # Document converter for multiple formats
@@ -117,36 +124,42 @@ if RAG_AVAILABLE and OPENAI_AVAILABLE:
             ".jpg": InputFormat.IMAGE,
             ".jpeg": InputFormat.IMAGE,
         }
-    except Exception:
+    except Exception as e:
+        logger.error(f"RAG Setup Error: {e}")
         RAG_AVAILABLE = False
 
 
-def get_or_create_session_store(session_id: str) -> dict:
+async def get_or_create_session_store(session_id: str) -> dict:
     """Get or create a ChromaDB collection for a session."""
     if not RAG_AVAILABLE or chroma_client is None:
         raise RuntimeError("RAG system not available")
-    if session_id not in session_stores:
-        collection_name = f"session_{hashlib.md5(session_id.encode()).hexdigest()[:16]}"
-        try:
-            collection = chroma_client.get_or_create_collection(
-                name=collection_name,
-                metadata={"hnsw:space": "cosine"}
-            )
-        except Exception:
-            # If collection exists with different settings, delete and recreate
+    
+    async with sessions_lock:
+        if session_id not in session_stores:
+            # Basic sanitization of session_id for collection name
+            safe_id = hashlib.sha256(session_id.encode()).hexdigest()[:16]
+            collection_name = f"session_{safe_id}"
             try:
-                chroma_client.delete_collection(collection_name)
+                collection = chroma_client.get_or_create_collection(
+                    name=collection_name,
+                    metadata={"hnsw:space": "cosine"}
+                )
             except Exception:
-                pass
-            collection = chroma_client.create_collection(
-                name=collection_name,
-                metadata={"hnsw:space": "cosine"}
-            )
-        session_stores[session_id] = {
-            "collection": collection,
-            "files": {}  # filename -> {id, chunks_count, added_at}
-        }
-    return session_stores[session_id]
+                # If collection exists with different settings, delete and recreate
+                try:
+                    chroma_client.delete_collection(collection_name)
+                except Exception:
+                    pass
+                collection = chroma_client.create_collection(
+                    name=collection_name,
+                    metadata={"hnsw:space": "cosine"}
+                )
+            session_stores[session_id] = {
+                "collection": collection,
+                "files": {},  # filename -> {id, chunks_count, added_at}
+                "lock": asyncio.Lock()
+            }
+        return session_stores[session_id]
 
 
 async def get_embeddings(texts: list[str]) -> list[list[float]]:
@@ -169,11 +182,16 @@ async def extract_document_text(file_path: Path) -> str:
         return result.document.export_to_markdown()
     except Exception as e:
         logger.error(f"Document extraction error: {e}")
-        # Fallback: try reading as plain text
-        try:
-            return file_path.read_text(encoding="utf-8", errors="ignore")
-        except Exception:
-            raise ValueError(f"Could not extract text from {file_path.name}: {e}")
+        
+        # Fallback: ONLY try reading as plain text for text-based extensions
+        text_extensions = {'.txt', '.md', '.csv', '.json', '.xml', '.html', '.htm', '.log'}
+        if file_path.suffix.lower() in text_extensions:
+            try:
+                return file_path.read_text(encoding="utf-8", errors="ignore")
+            except Exception as fallback_err:
+                logger.warning(f"Fallback text read failed: {fallback_err}")
+        
+        raise ValueError(f"Could not extract text from {file_path.name}: {e}")
 
 
 async def process_and_store_document(
@@ -182,7 +200,7 @@ async def process_and_store_document(
     content: bytes
 ) -> dict:
     """Process a document and store its chunks in the session's vector store."""
-    store = get_or_create_session_store(session_id)
+    store = await get_or_create_session_store(session_id)
     collection = store["collection"]
 
     # Determine file format
@@ -210,32 +228,33 @@ async def process_and_store_document(
         embeddings = await get_embeddings(chunks)
 
         # Generate unique IDs for chunks
-        doc_id = hashlib.md5(f"{session_id}:{filename}".encode()).hexdigest()[:12]
+        doc_id = hashlib.sha256(f"{session_id}:{filename}".encode()).hexdigest()[:12]
         chunk_ids = [f"{doc_id}_chunk_{i}" for i in range(len(chunks))]
 
-        # Remove existing chunks for this file (if re-uploading)
-        existing_ids = [id for id in chunk_ids if id in [item for item in store["files"].get(filename, {}).get("chunk_ids", [])]]
-        if existing_ids:
-            try:
-                collection.delete(ids=existing_ids)
-            except Exception:
-                pass
+        async with store["lock"]:
+            # Remove existing chunks for this file (if re-uploading)
+            existing_ids = [id for id in chunk_ids if id in [item for item in store["files"].get(filename, {}).get("chunk_ids", [])]]
+            if existing_ids:
+                try:
+                    collection.delete(ids=existing_ids)
+                except Exception:
+                    pass
 
-        # Add to ChromaDB
-        collection.add(
-            ids=chunk_ids,
-            embeddings=embeddings,
-            documents=chunks,
-            metadatas=[{"filename": filename, "chunk_index": i} for i in range(len(chunks))]
-        )
+            # Add to ChromaDB
+            collection.add(
+                ids=chunk_ids,
+                embeddings=embeddings,
+                documents=chunks,
+                metadatas=[{"filename": filename, "chunk_index": i} for i in range(len(chunks))]
+            )
 
-        # Update session store info
-        store["files"][filename] = {
-            "doc_id": doc_id,
-            "chunk_ids": chunk_ids,
-            "chunks_count": len(chunks),
-            "text_length": len(text)
-        }
+            # Update session store info
+            store["files"][filename] = {
+                "doc_id": doc_id,
+                "chunk_ids": chunk_ids,
+                "chunks_count": len(chunks),
+                "text_length": len(text)
+            }
 
         return {
             "filename": filename,
@@ -321,8 +340,17 @@ async def retrieve_context(session_id: str, query: str) -> tuple[str, dict]:
         return empty_result
 
 
+# --- Lifespan Manager (Start/Stop Events) ---
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Startup Code
+    logger.info("🚀 Server startet. GPU Semaphore initialisiert.")
+    yield
+    # Shutdown Code (Ressourcen aufräumen)
+    logger.info("🛑 Server fährt herunter.")
+
 # FastAPI App initialisieren
-app = FastAPI(title="BeeAI Analyst")
+app = FastAPI(title="BeeAI Analyst", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -331,9 +359,6 @@ app.add_middleware(
     allow_methods=["POST", "GET"],
     allow_headers=["*"],
 )
-logging.basicConfig(level=logging.WARNING)
-logger = logging.getLogger("BeeAI")
-logger.setLevel(logging.INFO)
 
 class QueryRequest(BaseModel):
     query: str = Field(..., min_length=3, max_length=1000, description="Die Analyse-Anfrage")
@@ -345,14 +370,6 @@ llm = ChatModel.from_name(
     ChatModelParameters(temperature=0.1),
     tool_choice_support={"auto", "none"}
 )
-# --- Lifespan Manager (Start/Stop Events) ---
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    # Startup Code
-    logger.info("🚀 Server startet. GPU Semaphore initialisiert.")
-    yield
-    # Shutdown Code (Ressourcen aufräumen)
-    logger.info("🛑 Server fährt herunter.")
 
 def fast_serialize(obj):
     clean = to_jsonable_python(obj, fallback=str)
@@ -391,9 +408,7 @@ async def run_agent(user_query: str, msg_queue: asyncio.Queue, session_id: Optio
             except asyncio.QueueFull:
                 pass
 
-    # Wir nutzen den Root Emitter für Events
-    root_emitter = Emitter.root()
-    root_emitter.on("*.*", queue_listener)
+    agent = None
 
     try:
         # Retrieve RAG context if session has uploaded documents
@@ -401,6 +416,11 @@ async def run_agent(user_query: str, msg_queue: asyncio.Queue, session_id: Optio
         rag_metadata = {"total_chunks": 0, "sources": []}
         if session_id:
             rag_context, rag_metadata = await retrieve_context(session_id, user_query)
+
+        # Truncate RAG context to prevent context overflow (Safety Feature)
+        if len(rag_context) > MAX_CONTEXT_LENGTH:
+            rag_context = rag_context[:MAX_CONTEXT_LENGTH] + "\n...[TRUNCATED DUE TO LENGTH]..."
+            logger.warning(f"RAG context truncated for session {session_id} (exceeded {MAX_CONTEXT_LENGTH} chars)")
 
         # Build enhanced instructions with RAG context
         enhanced_instructions = SYSTEM_INSTRUCTIONS
@@ -446,6 +466,12 @@ When answering, prioritize information from the uploaded documents when relevant
             ]
         )
 
+        # Use the agent's specific emitter instead of the global root emitter
+        if hasattr(agent, "emitter"):
+            agent.emitter.on("*.*", queue_listener)
+        else:
+             logger.warning("Agent does not have an emitter property. Logging may be incomplete.")
+
         start_msg = {"type": "status", "text": "Agent analysiert Anfrage..."}
         await msg_queue.put(fast_serialize(start_msg))
         # Hier WICHTIG: await agent.run() direkt aufrufen
@@ -459,12 +485,12 @@ When answering, prioritize information from the uploaded documents when relevant
         # Kein Log nötig, Task stirbt einfach
         raise
     except Exception as e:
-        err_msg = {"type": "error", "text": str(e)}
+        logger.error(f"Agent Error: {e}")
+        err_msg = {"type": "error", "text": "An internal error occurred."}
         await msg_queue.put(fast_serialize(err_msg))
-        print(f"Agent Error: {e}")
     finally:
-        if hasattr(root_emitter, "off"):
-            root_emitter.off("*.*", queue_listener)
+        if agent and hasattr(agent, "emitter"):
+            agent.emitter.off("*.*", queue_listener)
         
         # None ist das Signal zum Beenden, das muss kein String sein
         await msg_queue.put(None)
@@ -492,17 +518,28 @@ async def upload_file(
         )
 
     try:
-        content = await file.read()
-        if len(content) > 50 * 1024 * 1024:  # 50MB limit
-            return JSONResponse(
-                status_code=400,
-                content={"error": "File too large. Maximum size is 50MB."}
-            )
+        # Sanitize filename to prevent path traversal
+        safe_filename = file.filename.replace("\\", "/").split("/")[-1]
+        
+        # Read file in chunks to enforce size limit
+        MAX_SIZE = 50 * 1024 * 1024
+        content = bytearray()
+        
+        while True:
+            chunk = await file.read(1024 * 1024)  # Read 1MB chunks
+            if not chunk:
+                break
+            content.extend(chunk)
+            if len(content) > MAX_SIZE:
+                return JSONResponse(
+                    status_code=400,
+                    content={"error": "File too large. Maximum size is 50MB."}
+                )
 
         result = await process_and_store_document(
             session_id=session_id,
-            filename=file.filename,
-            content=content
+            filename=safe_filename,
+            content=bytes(content)
         )
         return JSONResponse(content=result)
     except ValueError as e:
@@ -514,7 +551,7 @@ async def upload_file(
         logger.error(f"Upload error: {e}")
         return JSONResponse(
             status_code=500,
-            content={"error": f"Processing failed: {str(e)}"}
+            content={"error": "Processing failed due to an internal error."}
         )
 
 
@@ -551,18 +588,20 @@ async def delete_session_file(session_id: str, filename: str):
         )
 
     try:
-        # Delete chunks from ChromaDB
-        chunk_ids = store["files"][filename].get("chunk_ids", [])
-        if chunk_ids:
-            store["collection"].delete(ids=chunk_ids)
+        async with store["lock"]:
+            # Delete chunks from ChromaDB
+            chunk_ids = store["files"].get(filename, {}).get("chunk_ids", [])
+            if chunk_ids:
+                store["collection"].delete(ids=chunk_ids)
 
-        # Remove from files dict
-        del store["files"][filename]
+            # Remove from files dict
+            del store["files"][filename]
         return JSONResponse(content={"status": "deleted", "filename": filename})
     except Exception as e:
+        logger.error(f"Delete failed: {e}")
         return JSONResponse(
             status_code=500,
-            content={"error": f"Delete failed: {str(e)}"}
+            content={"error": "Delete failed due to an internal error."}
         )
 
 
@@ -627,4 +666,4 @@ async def home():
 if __name__ == "__main__":
     # log_level="error" unterdrückt Standard-Logs, ähnlich wie bei Flask vorher
     print(f"Server ready at http://127.0.0.1:5000/")
-    uvicorn.run(app, host="0.0.0.0", port=5000, log_level="error")
+    uvicorn.run(app, host="127.0.0.1", port=5000, log_level="error")
